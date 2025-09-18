@@ -1,0 +1,8 @@
+growwapi
+pyotp
+fastapi
+requests
+python-dotenv
+uvicorn
+mangum
+pytz
