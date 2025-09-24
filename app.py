@@ -402,7 +402,7 @@ def place_stop_loss_sell_order(req: StopLossOrderRequest):
     try:
         groww = GrowwAPI(groww_state.access_token)
         
-        # Test token validity
+        # Test token validity and refresh if needed
         try:
             test_response = groww.get_ltp(
                 segment=groww.SEGMENT_CASH,
@@ -427,18 +427,31 @@ def place_stop_loss_sell_order(req: StopLossOrderRequest):
         if ltp is None:
             raise HTTPException(status_code=404, detail=f"Ticker not found: {ticker}")
         
-        # Validate stop loss price (should be below current price for sell order)
+        # If stop loss price is higher than LTP, use LTP as stop loss
         if req.stop_loss_price >= ltp:
-            raise HTTPException(
-                status_code=400, 
-                detail=f"Stop loss price (₹{req.stop_loss_price}) should be below current LTP (₹{ltp}) for sell order"
-            )
+            print(f"⚠️ Stop loss price (₹{req.stop_loss_price}) is above LTP (₹{ltp}). Using LTP as stop loss.")
+            req.stop_loss_price = ltp
         
         print(f"📈 Current LTP for {ticker}: ₹{ltp}")
         print(f"🛑 Stop Loss Price: ₹{req.stop_loss_price}")
         print(f"📋 Order Source: {req.source}")
         
-        # Place stop loss order (using regular order with stop loss parameters)
+        # Adjust stop loss and limit prices to valid tick sizes
+        adjusted_stop_loss = adjust_to_tick_size(req.stop_loss_price)
+        adjusted_limit = adjust_to_tick_size(req.limit_price) if req.limit_price else None
+        
+        if adjusted_stop_loss != req.stop_loss_price:
+            print(f"📊 Adjusted stop loss from ₹{req.stop_loss_price} to ₹{adjusted_stop_loss}")
+            
+        if req.limit_price and adjusted_limit != req.limit_price:
+            print(f"📊 Adjusted limit price from ₹{req.limit_price} to ₹{adjusted_limit}")
+            
+        # Update request with adjusted prices
+        req.stop_loss_price = adjusted_stop_loss
+        if req.limit_price:
+            req.limit_price = adjusted_limit
+            
+        # Place stop loss order
         stop_loss_response = groww.place_order(
             trading_symbol=ticker,
             quantity=req.quantity,
@@ -470,17 +483,27 @@ def place_stop_loss_sell_order(req: StopLossOrderRequest):
                 "stop_loss_price": req.stop_loss_price,
                 "limit_price": req.limit_price,
                 "current_ltp": ltp,
+                "used_ltp_as_stop": req.stop_loss_price == ltp,
                 "source": req.source,
                 "timestamp": datetime.now().isoformat()
             }
         else:
             print(f"❌ Stop Loss Order failed: {stop_loss_response}")
-            send_push_notification(f"{req.source}: Stop Loss Failed {ticker}", "Stop loss order placement failed")
-            raise HTTPException(status_code=400, detail=f"Stop loss order failed: {stop_loss_response}")
+            send_push_notification(
+                f"{req.source}:{ticker} Stop Loss Failed ", 
+                "Stop loss order placement failed"
+            )
+            raise HTTPException(
+                status_code=400, 
+                detail=f"Stop loss order failed: {stop_loss_response}"
+            )
             
     except Exception as e:
         print(f"❌ Error placing stop loss order: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error placing stop loss order: {str(e)}")
+        raise HTTPException(
+            status_code=500, 
+            detail=f"Error placing stop loss order: {str(e)}"
+        )
 
 @app.post("/gtt/buy")
 def place_gtt_buy_order(req: GTTOrderRequest):
@@ -656,7 +679,7 @@ def modify_gtt_order(order_id: str, req: GTTOrderUpdate):
             groww_order_id=order_id        )
         
         if modified_order and modified_order.get("groww_order_id"):            
-            print(f"✅ {req.source}: GTT Order modified successfully")
+            print(f"✅ {req.source}: {clean_ticker} : GTT Order modified successfully")
             
             send_push_notification(
                 f"{req.source}: GTT Order Modified",
@@ -743,6 +766,19 @@ def modify_stop_loss_order(order_id: str, req: StopLossOrderUpdate):
         print(f"🛑 New Stop Loss Price: ₹{req.stop_loss_price}")
         print(f"📋 Order Source: {req.source}")
 
+        # Adjust prices if provided
+        if req.stop_loss_price:
+            adjusted_stop_loss = adjust_to_tick_size(req.stop_loss_price)
+            if adjusted_stop_loss != req.stop_loss_price:
+                print(f"📊 Adjusted stop loss from ₹{req.stop_loss_price} to ₹{adjusted_stop_loss}")
+            req.stop_loss_price = adjusted_stop_loss
+            
+        if req.limit_price:
+            adjusted_limit = adjust_to_tick_size(req.limit_price)
+            if adjusted_limit != req.limit_price:
+                print(f"📊 Adjusted limit price from ₹{req.limit_price} to ₹{adjusted_limit}")
+            req.limit_price = adjusted_limit
+            
         # Modify order
         modified_order = groww.modify_order(
             groww_order_id=order_id,
@@ -757,7 +793,7 @@ def modify_stop_loss_order(order_id: str, req: StopLossOrderUpdate):
             print(f"✅ Stop Loss Order modified: {order_id}")
             
             send_push_notification(
-                f"{req.source}: Stop Loss Modified {ticker}",
+                f"{req.source}: Updated SL {ticker}",
                 f"Stop loss order modified successfully @ ₹{req.stop_loss_price if req.stop_loss_price else order_detail.get('trigger_price')}"
             )
 
@@ -774,10 +810,10 @@ def modify_stop_loss_order(order_id: str, req: StopLossOrderUpdate):
                 "timestamp": datetime.now().isoformat()
             }
         else:
-            print(f"❌ Stop Loss Order modification failed: {modified_order}")
+            print(f"❌ {req.source}:{ticker}: SL modification failed: {modified_order}")
             send_push_notification(
-                f"{req.source}: Stop Loss Modification Failed {ticker}",
-                f"Failed to modify stop loss order {order_id}"
+                f"{req.source}:{ticker}: SL modification failed",
+                f"{modified_order}"
             )
             raise HTTPException(
                 status_code=400,
@@ -857,5 +893,26 @@ def send_push_notification(title: str, message: str):
         print("✅ Notification sent!")
     except requests.exceptions.RequestException as e:
         print(f"❌ Failed to send notification: {e}")
+
+def adjust_to_tick_size(price: float) -> float:
+    """Adjust price to nearest valid tick size based on price range"""
+    if price < 250:
+        tick_size = 0.01
+    elif price <= 1000:
+        tick_size = 0.05
+    elif price <= 5000:
+        tick_size = 0.10
+    elif price <= 10000:
+        tick_size = 0.50
+    elif price <= 20000:
+        tick_size = 1.00
+    else:
+        tick_size = 5.00
+        
+    # Round to nearest tick
+    adjusted_price = round(price / tick_size) * tick_size
+    
+    # Round to 2 decimal places for consistency
+    return round(adjusted_price, 2)
 
 
